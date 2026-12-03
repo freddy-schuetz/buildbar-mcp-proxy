@@ -416,6 +416,23 @@ app.post('/status', express.urlencoded({ extended: false, limit: '16kb' }), expr
   }
 });
 
+// Selbstheilung (03.12.2026): Ist der letzte Build dieser App gescheitert, baut sie ab jetzt ohne Build-Cache.
+// Nixpacks haengt .next/cache von Build zu Build ein, und Next 16 wiederholt einen einmal gecachten Fehler aus
+// .next/cache/turbopack auch nach der Reparatur. force=true baut ohne diese Cache-Einhaengungen (geprueft auf dem
+// TCF-Server). Einmal reicht nicht: Der alte Cache bleibt liegen, der naechste normale Build scheiterte wieder.
+async function ohneCacheNoetig(rec) {
+  if (rec.ohneCache) return true;
+  if (!rec.lastDeployment) return false;
+  try {
+    const r = await cf('/deployments/' + rec.lastDeployment);
+    const j = await r.json().catch(() => ({}));
+    if (j && j.status === 'failed') { rec.ohneCache = true; return true; }
+  } catch (e) {
+    // Status nicht lesbar: normal bauen.
+  }
+  return false;
+}
+
 // --- On-Demand Frontend-Deploy: Coolify-App aus dem Repo (nur wenn der Teilnehmer es will) ---
 app.post('/deploy', express.urlencoded({ extended: false, limit: '16kb' }), express.json({ limit: '16kb' }), async (req, res) => {
   const token = String((req.body && req.body.token) || '').trim();
@@ -475,11 +492,16 @@ app.post('/deploy', express.urlencoded({ extended: false, limit: '16kb' }), expr
       }
       store.set(token, rec); persist();
     }
-    const dr = await cf('/deploy?uuid=' + rec.appUuid + '&force=false', { method: 'POST' });
+    const ohneCache = await ohneCacheNoetig(rec);
+    const dr = await cf('/deploy?uuid=' + rec.appUuid + '&force=' + (ohneCache ? 'true' : 'false'), { method: 'POST' });
     const dj = await dr.json().catch(() => ({}));
     const du = dj && dj.deployments && dj.deployments[0] && dj.deployments[0].deployment_uuid;
     if (du) { rec.lastDeployment = du; store.set(token, rec); persist(); }
     const out = { url: rec.appDomain, app: rec.appUuid, status: 'deploying', hint: 'Erster Build dauert 1-2 Minuten.' };
+    if (ohneCache) {
+      out.ohne_cache = true;
+      out.hint = 'Der Build laeuft ohne Build-Cache, weil ein frueherer Build gescheitert ist. Er dauert etwa vier bis sechs Minuten.';
+    }
     out.pruefen = 'Antwortet die Adresse nicht: POST /status mit demselben token zeigt Ausgang und Fehlerzeilen des Builds.';
     if (envFailed.length) { out.env_failed = envFailed; out.warning = 'Diese Umgebungsvariablen konnten nicht gesetzt werden. Die App startet ohne sie.'; }
     res.json(out);
